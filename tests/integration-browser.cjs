@@ -6,11 +6,16 @@ const { chromium } = require('playwright');
 const oocRoot = path.resolve(__dirname, '..');
 const translatorRoot = path.resolve(process.argv[2] || path.join(oocRoot, '../in_tr'));
 const screenshotDir = process.env.SCREENSHOT_DIR;
+const companionRoot = process.env.SSEUKSSAK_ROOT;
 const modules = {
-    '/script.js': `export const getCurrentChatId=()=>harness.chatId;export let is_send_press=false;export const saveSettingsDebounced=()=>harness.persistSettings();export const substituteParams=t=>t;export const sendTextareaMessage=async()=>{harness.normalSends.push(document.querySelector('#send_textarea').value);document.querySelector('#send_textarea').value='';};`,
+    '/script.js': `export const getCurrentChatId=()=>harness.chatId;export let is_send_press=false;export const saveSettingsDebounced=()=>harness.persistSettings();export const substituteParams=t=>t;export const sendTextareaMessage=async()=>{harness.normalSends.push(document.querySelector('#send_textarea').value);document.querySelector('#send_textarea').value='';};export const Generate=async()=>{};export const eventSource=harness.ctx.eventSource;export const event_types=harness.ctx.eventTypes;export const main_api='openai';export const swipeState={};export const showSwipeButtons=()=>{};`,
     '/scripts/extensions.js': `export const extension_settings=harness.ctx.extensionSettings;export const getContext=()=>harness.ctx;`,
     '/scripts/openai.js': `export const oai_settings={preset_settings_openai:'Default'};export const promptManager={activeCharacter:0,getPromptOrderEntry:(_,id)=>harness.entries[id],getPromptOrderForCharacter:()=>[{identifier:'a',enabled:true},{identifier:'b',enabled:false}],getPromptById:id=>({name:id,role:'system'})};`,
     '/scripts/RossAscends-mods.js': `export const shouldSendOnEnter=()=>true;`,
+    '/scripts/popup.js': `export const POPUP_TYPE={CONFIRM:1};export const callGenericPopup=async()=>1;`,
+    '/scripts/chats.js': `export const hasPendingFileAttachment=()=>false;`,
+    '/scripts/group-chats.js': `export const is_group_generating=false;`,
+    '/scripts/constants.js': `export const SWIPE_STATE={};`,
     '/scripts/extensions/shared.js': `export const ConnectionManagerRequestService={getSupportedProfiles:()=>[{id:'profile',name:'Test profile',api:'openai',model:'Test model'}],sendRequest:(...args)=>new Promise((resolve,reject)=>harness.requests.push({args,resolve,reject}))};`,
 };
 const html = `<!doctype html><meta charset="utf-8"><style>
@@ -21,7 +26,7 @@ const html = `<!doctype html><meta charset="utf-8"><style>
 window.harness={chatId:'one',requests:[],normalSends:[],saves:[],prompts:[],toasts:[],entries:{a:{enabled:true},b:{enabled:false}}};
 const listeners={};
 harness.ctx={chat:[],characterId:0,groupId:null,name1:'Test',CONNECT_API_MAP:{openai:{selected:'openai'}},extensionSettings:{inputTranslator:{profileId:'profile',contextTurns:0,maxTranslationTokens:6144,autoTranslateOnSend:true},OOC_CHAT:{instruction:'Answer in English.',promptExclusions:{Default:['a']}}},accountStorage:localStorage,saveSettingsDebounced(){},eventTypes:{CHAT_CHANGED:'changed',MESSAGE_SENT:'sent',USER_MESSAGE_RENDERED:'rendered'},eventSource:{on:(type,fn)=>(listeners[type]??=[]).push(fn),emit:async(type,id)=>{for(const fn of listeners[type]??[])await fn(id);}},saveChat:async()=>{harness.saves.push(JSON.parse(JSON.stringify(harness.ctx.chat)));localStorage.setItem('test-chat',JSON.stringify(harness.ctx.chat));},addOneMessage:message=>{const id=harness.ctx.chat.indexOf(message);const node=document.createElement('div');node.className='mes';node.setAttribute('mesid',id);const text=document.createElement('div');text.className='mes_text';text.textContent=message.mes;node.append(text);document.querySelector('#chat').append(node);},executeSlashCommandsWithOptions:async()=>{const copy=harness.ctx.chat.filter(m=>!m.is_system).map((m,index)=>({...m,index}));let abort=false;window.oocChatGenerationInterceptor(copy,4096,()=>{abort=true;});if(!abort){harness.prompts.push(copy);await harness.ctx.saveChat();}},scrollChatToBottom(){}};
-window.SillyTavern={getContext:()=>harness.ctx};window.toastr={error:m=>harness.toasts.push(m),warning:m=>harness.toasts.push(m),success(){},info(){}};
+window.SillyTavern={getContext:()=>harness.ctx};window.jQuery=fn=>fn();window.toastr={error:m=>harness.toasts.push(m),warning:m=>harness.toasts.push(m),success(){},info(){}};
 const savedSettings=JSON.parse(localStorage.getItem('test-settings')||'null');if(savedSettings)harness.ctx.extensionSettings=savedSettings;
 harness.persistSettings=()=>localStorage.setItem('test-settings',JSON.stringify(harness.ctx.extensionSettings));
 if(!localStorage.getItem('seeded')){localStorage.setItem('OOC_CHAT_PERSONA_PROMPT','Legacy persona.');localStorage.setItem('seeded','1');}
@@ -31,10 +36,18 @@ if(!localStorage.getItem('seeded')){localStorage.setItem('OOC_CHAT_PERSONA_PROMP
     new (require('node:vm').Script)(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
     const server = http.createServer((req, res) => {
         const url = new URL(req.url, 'http://localhost').pathname;
-        if (url === '/') { res.setHeader('Content-Type', 'text/html'); res.end(html); return; }
+        if (url === '/') {
+            let rendered=html;
+            if(companionRoot){
+                rendered=rendered.replace('</style>', '</style><link rel="stylesheet" href="/scripts/extensions/third-party/sseukssak/style.css">');
+                const companionImport="await import('/scripts/extensions/third-party/sseukssak/index.js');";
+                rendered=process.env.COMPANION_FIRST?rendered.replace("await import('/scripts/extensions/third-party/OOC_CHAT/index.js');",companionImport+"await import('/scripts/extensions/third-party/OOC_CHAT/index.js');"):rendered.replace('window.ready=true;',companionImport+'window.ready=true;');
+            }
+            res.setHeader('Content-Type', 'text/html'); res.end(rendered); return;
+        }
         if (modules[url]) { res.setHeader('Content-Type', 'text/javascript'); res.end(modules[url]); return; }
-        const match = url.match(/^\/scripts\/extensions\/third-party\/(in_tr|OOC_CHAT)\/([a-z.]+)$/);
-        if (match) { res.setHeader('Content-Type', match[2].endsWith('.css') ? 'text/css' : 'text/javascript'); res.end(fs.readFileSync(path.join(match[1] === 'OOC_CHAT' ? oocRoot : translatorRoot, match[2]))); return; }
+        const match = url.match(/^\/scripts\/extensions\/third-party\/(in_tr|OOC_CHAT|sseukssak)\/([a-z.]+)$/);
+        if (match) { res.setHeader('Content-Type', match[2].endsWith('.css') ? 'text/css' : match[2].endsWith('.png')?'image/png':'text/javascript'); res.end(fs.readFileSync(path.join(match[1] === 'OOC_CHAT' ? oocRoot : match[1]==='sseukssak'?companionRoot:translatorRoot, match[2]))); return; }
         res.statusCode = 404; res.end();
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -45,6 +58,34 @@ if(!localStorage.getItem('seeded')){localStorage.setItem('OOC_CHAT_PERSONA_PROMP
         const errors = []; page.on('pageerror', e => { errors.push(e.message); console.error('PAGE:', e.message); });
         async function integrationChecked(value){await page.evaluate(()=>document.querySelector('#ooc-chat-settings .inline-drawer-content').style.display='block');await page.locator('#ooc-chat-translate-input').setChecked(value);}
         await page.goto(`http://127.0.0.1:${server.address().port}/`); await page.waitForFunction(() => window.ready);
+        if(companionRoot){
+            assert.equal(await page.locator('.sseukssak-bar').count(),1);
+            for(const theme of ['dark','light']){
+                await page.evaluate(theme=>{
+                    const light=theme==='light',style=document.body.style;
+                    style.setProperty('--SmartThemeBlurTintColor',light?'rgb(240, 235, 225)':'rgb(25, 30, 40)');
+                    style.setProperty('--SmartThemeBodyColor',light?'rgb(30, 35, 45)':'rgb(235, 240, 245)');
+                    style.setProperty('--SmartThemeQuoteColor',light?'rgb(80, 90, 150)':'rgb(150, 180, 235)');
+                    style.setProperty('--SmartThemeBorderColor',light?'rgb(100, 110, 120)':'rgb(90, 100, 115)');
+                    style.setProperty('--SmartThemeEmColor',light?'rgb(100, 105, 115)':'rgb(175, 185, 200)');
+                    style.backgroundColor=light?'rgb(225, 220, 210)':'rgb(20, 25, 35)';
+                    style.color=light?'rgb(30, 35, 45)':'rgb(235, 240, 245)';
+                    style.setProperty('--SmartThemeChatTintColor','rgb(255, 0, 255)');
+                    let custom=document.querySelector('#test-theme');if(!custom){custom=document.createElement('style');custom.id='test-theme';document.head.append(custom);}
+                    custom.textContent='.menu_button{background:var(--SmartThemeBlurTintColor);color:var(--SmartThemeBodyColor);border-color:var(--SmartThemeBorderColor);border-radius:9px}.text_pole{background:var(--SmartThemeBlurTintColor);color:var(--SmartThemeBodyColor);border-color:var(--SmartThemeBorderColor)}';
+                },theme);
+                const styles=await page.evaluate(()=>{const read=id=>{const s=getComputedStyle(document.querySelector(id));return {bg:s.backgroundColor,color:s.color,border:s.borderColor,radius:s.borderRadius,height:s.minHeight};};return {ooc:read('#ooc-chat-label'),companion:read('.sseukssak-brand'),bar:read('#ooc-chat-container'),input:read('#ooc-chat-input')};});
+                assert.deepEqual(styles.ooc,styles.companion);assert.equal(styles.bar.bg,'rgba(0, 0, 0, 0)');assert.equal(styles.input.color,styles.ooc.color);
+                for(const width of [320,390,768,1280]){
+                    await page.setViewportSize({width,height:800});
+                    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+                    for(const selector of ['#ooc-chat-label','#ooc-chat-send','#ooc-chat-collapse','.sseukssak-brand','.sseukssak-collapse'])assert.equal(await page.locator(selector).isVisible(),true);
+                    if(screenshotDir)await page.screenshot({path:path.join(screenshotDir,`paired-${theme}-${width}.png`)});
+                }
+                await page.locator('#ooc-chat-collapse').click();assert.equal(await page.locator('#ooc-chat-input').isVisible(),false);assert.equal(await page.locator('.sseukssak-brand').isVisible(),true);
+                await page.locator('#ooc-chat-collapse').click();await page.locator('.sseukssak-collapse').click();assert.equal(await page.locator('#ooc-chat-input').isVisible(),true);
+            }
+        }
         assert.equal(await page.locator('#ooc-chat-translate-input').isChecked(),false);
         await page.locator('#ooc-chat-label').click(); await page.locator('[data-ooc-tab="persona"]').click();
         assert.equal(await page.locator('#ooc-chat-persona-input').inputValue(), 'Legacy persona.');
@@ -128,6 +169,6 @@ if(!localStorage.getItem('seeded')){localStorage.setItem('OOC_CHAT_PERSONA_PROMP
         await page.evaluate(()=>harness.requests[0].resolve({content:'Regular chat.'}));await page.waitForFunction(()=>harness.normalSends.length===1);
         assert.equal(await page.evaluate(()=>harness.normalSends[0]),'Regular chat.');
         assert.deepEqual(errors, []);
-        console.log('PASS: real Chrome UI at 320/390/768/1280; persona migration/CRUD/reload; actual entry/guard/loader translation chain; English bypass, provider failure, stale response; no page errors.');
+        console.log(`PASS: real Chrome UI at 320/390/768/1280; companion=${Boolean(companionRoot)}, companion-first=${Boolean(process.env.COMPANION_FIRST)}; persona migration/CRUD/reload; actual entry/guard/loader translation chain; English bypass, provider failure, stale response; no page errors.`);
     } finally { await browser?.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(e => { console.error(e); process.exitCode = 1; });
