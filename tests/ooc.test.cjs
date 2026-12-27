@@ -23,7 +23,7 @@ function setup({ text = '설명해 줘', storage = new Map(), translator = true,
             getItem: key => storage.get(key) ?? null,
             setItem: (key, value) => { if (failStorage) throw Error('storage failed'); storage.set(key, value); },
         },
-        eventTypes: { CHAT_CHANGED: 'changed', MESSAGE_SENT: 'sent', USER_MESSAGE_RENDERED: 'rendered' },
+        eventTypes: { CHAT_CHANGED: 'changed', MESSAGE_SENT: 'sent', USER_MESSAGE_RENDERED: 'rendered', GENERATION_ENDED: 'gen_ended', GENERATION_STOPPED: 'gen_stopped' },
         eventSource: {
             on: (type, fn) => (listeners[type] ??= []).push(fn),
             emit: async (type, id) => { for (const fn of listeners[type] ?? []) await fn(id); },
@@ -275,5 +275,72 @@ test('integration choice restores from settings and invalid legacy values defaul
     const s=setup({translationEnabled:null});s.setTranslationEnabled(true);
     const restored=setup({savedSettings:JSON.parse(JSON.stringify(s.settings))});assert.equal(restored.settings.translateInput,true);
     restored.setTranslationEnabled(false);assert.equal(setup({savedSettings:JSON.parse(JSON.stringify(restored.settings))}).settings.translateInput,false);
-    assert.equal(setup({translationEnabled:'true'}).settings.translateInput,false);
+    assert.equal(setup({savedSettings:{...restored.settings,translateInput:'true'}}).settings.translateInput,false);
+});
+
+test('swipe and regenerate on an OOC message reapply persona and exclusions, then restore on generation end/stop', async () => {
+    for (const [type, endEvent] of [['swipe', 'gen_ended'], ['regenerate', 'gen_stopped']]) {
+        const s = setup({ text: 'Explain.', storage: new Map([[LEGACY, 'Be concise.']]) });
+        await s.sendOocMessage();
+        assert.equal(s.entries.a.enabled, true);
+        const copy = [{ is_user: true, mes: s.context.chat[0].mes, extra: { ...s.context.chat[0].extra } }];
+        let aborted = false;
+        s.sandbox.oocChatGenerationInterceptor(copy, 4096, () => { aborted = true; }, type);
+        assert.equal(aborted, false);
+        assert.equal(copy[0].mes, s.buildOocGenerationText('Explain.', 'Answer in English.', 'Be concise.'));
+        assert.equal(s.entries.a.enabled, false);
+        assert.equal(s.entries.b.enabled, false);
+        assert.ok(!s.context.chat[0].mes.includes('OOC_INSTRUCTION'));
+        await s.context.eventSource.emit(endEvent);
+        assert.equal(s.entries.a.enabled, true);
+        assert.equal(s.entries.b.enabled, false);
+    }
+});
+
+test('continue on an AI reply to an OOC message reapplies persona and exclusions to the preceding OOC user message', async () => {
+    const s = setup({ text: 'Explain.', storage: new Map([[LEGACY, 'Be concise.']]) });
+    await s.sendOocMessage();
+    const copy = [
+        { is_user: true, mes: s.context.chat[0].mes, extra: { ...s.context.chat[0].extra } },
+        { is_user: false, mes: 'Partial OOC answer' },
+    ];
+    let aborted = false;
+    s.sandbox.oocChatGenerationInterceptor(copy, 4096, () => { aborted = true; }, 'continue');
+    assert.equal(aborted, false);
+    assert.equal(copy[0].mes, s.buildOocGenerationText('Explain.', 'Answer in English.', 'Be concise.'));
+    assert.equal(copy[1].mes, 'Partial OOC answer');
+    assert.equal(s.entries.a.enabled, false);
+    await s.context.eventSource.emit('gen_ended');
+    assert.equal(s.entries.a.enabled, true);
+});
+
+test('quiet, impersonate, and normal RP turns after an earlier OOC message do not trigger OOC retry handling', async () => {
+    const s = setup({ text: 'Explain.', storage: new Map([[LEGACY, 'Be concise.']]) });
+    await s.sendOocMessage();
+    for (const type of ['quiet', 'impersonate']) {
+        const copy = [{ is_user: true, mes: s.context.chat[0].mes, extra: { ...s.context.chat[0].extra } }];
+        s.sandbox.oocChatGenerationInterceptor(copy, 4096, () => assert.fail('must not abort'), type);
+        assert.equal(copy[0].mes, s.context.chat[0].mes);
+        assert.equal(s.entries.a.enabled, true);
+    }
+    const rpCopy = [
+        { is_user: true, mes: s.context.chat[0].mes, extra: { ...s.context.chat[0].extra } },
+        { is_user: false, mes: 'OOC reply' },
+        { is_user: true, mes: 'Back to RP' },
+    ];
+    s.sandbox.oocChatGenerationInterceptor(rpCopy, 4096, () => assert.fail('must not abort'), 'swipe');
+    assert.equal(rpCopy[0].mes, s.context.chat[0].mes);
+    assert.equal(rpCopy[2].mes, 'Back to RP');
+    assert.equal(s.entries.a.enabled, true);
+});
+
+test('retry failure aborts cleanly and restores partially disabled exclusions', async () => {
+    const s = setup({ text: 'Explain.', storage: new Map([[LEGACY, 'Be concise.']]) });
+    await s.sendOocMessage();
+    s.sandbox.promptManager.getPromptOrderEntry = (_, id) => { if (id === 'b') throw Error('Prompt manager failed'); return s.entries[id]; };
+    const copy = [{ is_user: true, mes: s.context.chat[0].mes, extra: { ...s.context.chat[0].extra } }];
+    let aborted = false;
+    s.sandbox.oocChatGenerationInterceptor(copy, 4096, () => { aborted = true; }, 'swipe');
+    assert.equal(aborted, true);
+    assert.equal(s.entries.a.enabled, true);
 });

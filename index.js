@@ -8,7 +8,7 @@ const CONTAINER_ID='ooc-chat-container',ROW_ID='ooc-chat-row',LABEL_ID='ooc-chat
 const PERSONA_STORAGE_KEY='OOC_CHAT_PERSONA_PROMPT';
 const PERSONA_PRESETS_KEY='OOC_CHAT_PERSONA_PRESETS';
 const KOREAN_INPUT_RE=/[\u1100-\u11FF\u3130-\u318F\uA960-\uA97F\uAC00-\uD7AF\uD7B0-\uD7FF]/;
-let chatRevision=0,inputRevision=0,activeSend=null;
+let chatRevision=0,inputRevision=0,activeSend=null,restoreRetryPromptStates=()=>{};
 const defaultSettings={instruction:'Answer in English.',messageColor:'#8fd3ff',showInput:true,translateInput:false,promptExclusions:{}};
 let settings={},sending=false,eventsBound=false,documentHandlersBound=false,initialized=false,barCollapsed=false,activePopoverTab='exclusions';
 
@@ -126,19 +126,39 @@ function applyPromptExclusionsForCurrentGeneration(){
     return restore;
 }
 
+// 스와이프·재생성·이어쓰기 시 임시 비활성화한 프롬프트 상태를 복원
+function cleanupRetryPromptStates(){const restore=restoreRetryPromptStates;restoreRetryPromptStates=()=>{};restore();}
+// 최초 전송 외 재생성 요청에서 OOC 대상 메시지를 판별
+function findRetryOocTarget(coreChat,type){
+    if(!Array.isArray(coreChat)||!coreChat.length||type==='quiet'||type==='impersonate')return null;
+    const candidate=type==='continue'?(coreChat.length>=2&&coreChat.at(-1)?.is_user===false?coreChat.at(-2):null):coreChat.at(-1);
+    return candidate?.is_user&&candidate.extra?.ooc_chat?candidate:null;
+}
+
 // SillyTavern passes a separate model-context copy to this interceptor. Keep
 // the existing latest-user persona format without exposing it to chat saves.
-globalThis.oocChatGenerationInterceptor=function(coreChat,contextSize,abort){
-    const job=activeSend;if(!job?.generating)return;
+globalThis.oocChatGenerationInterceptor=function(coreChat,contextSize,abort,type){
+    const job=activeSend;
+    if(job?.generating){
+        try{
+            job.assertCurrent();
+            if(job.chat[job.messageId]!==job.message||job.message.mes!==job.storedText)throw new Error('OOC 메시지가 변경되어 생성을 중단했어.');
+            // Model-context indexes are assigned after system-message filtering,
+            // so they cannot identify a message in the saved chat array.
+            const target=coreChat.find(item=>item.is_user&&item.extra?.ooc_chat&&item.extra.ooc_request_id===job.message.extra.ooc_request_id);
+            if(!target)throw new Error('모델에 전달할 OOC 메시지를 찾을 수 없어.');
+            if(job.persona.trim())target.mes=buildOocGenerationText(job.text,job.instruction,job.persona);
+        }catch(e){abort(true);toast(`OOC 생성 오류: ${e.message}`,'error');}
+        return;
+    }
+    const target=findRetryOocTarget(coreChat,type);
+    if(!target)return;
+    cleanupRetryPromptStates();
     try{
-        job.assertCurrent();
-        if(job.chat[job.messageId]!==job.message||job.message.mes!==job.storedText)throw new Error('OOC 메시지가 변경되어 생성을 중단했어.');
-        // Model-context indexes are assigned after system-message filtering,
-        // so they cannot identify a message in the saved chat array.
-        const target=coreChat.find(item=>item.is_user&&item.extra?.ooc_chat&&item.extra.ooc_request_id===job.message.extra.ooc_request_id);
-        if(!target)throw new Error('모델에 전달할 OOC 메시지를 찾을 수 없어.');
-        if(job.persona.trim())target.mes=buildOocGenerationText(job.text,job.instruction,job.persona);
-    }catch(e){abort(true);toast(`OOC 생성 오류: ${e.message}`,'error');}
+        const persona=getPersonaPrompt();
+        restoreRetryPromptStates=applyPromptExclusionsForCurrentGeneration();
+        if(persona.trim())target.mes=buildOocGenerationText(normalizeOocInput(target.mes),'',persona);
+    }catch(e){cleanupRetryPromptStates();abort(true);toast(`OOC 생성 오류: ${e.message}`,'error');}
 };
 
 async function sendOocMessage(){
@@ -169,6 +189,7 @@ async function sendOocMessage(){
         await emitIfAvailable(c,'MESSAGE_SENT',messageId);assertCurrent();
         c.addOneMessage(message);await emitIfAvailable(c,'USER_MESSAGE_RENDERED',messageId);assertCurrent();decorateOocMessage(messageId);
         if(is_send_press||chat.at(-1)!==message)throw new Error('채팅이 변경되거나 다른 응답이 시작되어 OOC 생성을 중단했어.');
+        cleanupRetryPromptStates();
         restorePromptStates=applyPromptExclusionsForCurrentGeneration();
         Object.assign(job,{generating:true,chat,messageId,message,storedText,text,instruction,persona,assertCurrent});
         await c.executeSlashCommandsWithOptions('/trigger await=true',{handleParserErrors:true,handleExecutionErrors:true});
@@ -188,7 +209,7 @@ function ensureOocBar(){let bar=document.getElementById(CONTAINER_ID);if(!bar){c
 function ensureUi(){ensureOocBar();injectSettingsPanel();}
 function scheduleUiBootstrap(){[0,250,1000,2500,5000].forEach(d=>setTimeout(ensureUi,d));}
 function bindDocumentHandlers(){if(documentHandlersBound)return;documentHandlersBound=true;document.addEventListener('pointerdown',e=>{const p=document.getElementById(POPOVER_ID);if(!p||p.hidden)return;const l=document.getElementById(LABEL_ID);if(p.contains(e.target)||l?.contains(e.target))return;closePromptPopover();},true);document.addEventListener('keydown',e=>{if(e.key==='Escape')closePromptPopover();});window.addEventListener('resize',()=>{const p=document.getElementById(POPOVER_ID);if(p&&!p.hidden)positionPromptPopover();});}
-function bindEvents(){if(eventsBound)return;const c=getContext(),es=c?.eventSource,et=c?.eventTypes;if(!es||!et)return;if(et.APP_READY)es.on(et.APP_READY,()=>{ensureUi();scheduleVisibleDecoration();});if(et.CHAT_CHANGED)es.on(et.CHAT_CHANGED,()=>{chatRevision+=1;if(activeSend?.generating&&is_send_press)c.stopGeneration?.();activeSend?.controller.abort();activeSend?.cleanup();ensureOocBar();closePromptPopover();scheduleVisibleDecoration();});if(et.OAI_PRESET_CHANGED_AFTER)es.on(et.OAI_PRESET_CHANGED_AFTER,()=>{const p=document.getElementById(POPOVER_ID);if(p&&!p.hidden){renderPromptPopover();requestAnimationFrame(positionPromptPopover);}});if(et.USER_MESSAGE_RENDERED)es.on(et.USER_MESSAGE_RENDERED,id=>decorateOocMessage(id));if(et.MESSAGE_EDITED)es.on(et.MESSAGE_EDITED,id=>setTimeout(()=>decorateOocMessage(id),0));eventsBound=true;}
+function bindEvents(){if(eventsBound)return;const c=getContext(),es=c?.eventSource,et=c?.eventTypes;if(!es||!et)return;if(et.APP_READY)es.on(et.APP_READY,()=>{ensureUi();scheduleVisibleDecoration();});if(et.CHAT_CHANGED)es.on(et.CHAT_CHANGED,()=>{chatRevision+=1;if(activeSend?.generating&&is_send_press)c.stopGeneration?.();activeSend?.controller.abort();activeSend?.cleanup();cleanupRetryPromptStates();ensureOocBar();closePromptPopover();scheduleVisibleDecoration();});if(et.GENERATION_ENDED)es.on(et.GENERATION_ENDED,cleanupRetryPromptStates);if(et.GENERATION_STOPPED)es.on(et.GENERATION_STOPPED,cleanupRetryPromptStates);if(et.OAI_PRESET_CHANGED_AFTER)es.on(et.OAI_PRESET_CHANGED_AFTER,()=>{const p=document.getElementById(POPOVER_ID);if(p&&!p.hidden){renderPromptPopover();requestAnimationFrame(positionPromptPopover);}});if(et.USER_MESSAGE_RENDERED)es.on(et.USER_MESSAGE_RENDERED,id=>decorateOocMessage(id));if(et.MESSAGE_EDITED)es.on(et.MESSAGE_EDITED,id=>setTimeout(()=>decorateOocMessage(id),0));eventsBound=true;}
 async function initOocChat(){if(initialized)return;initialized=true;loadSettings();bindEvents();bindDocumentHandlers();ensureUi();scheduleUiBootstrap();scheduleVisibleDecoration();console.log('[OOC Chat] v1.6.3 loaded');}
 export async function init(){await initOocChat();}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initOocChat,{once:true});else initOocChat();
