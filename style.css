@@ -303,8 +303,8 @@ body.no-blur #ooc-chat-prompt-popover {
 }
 
 /* 단일 입력창 모드: 기본 입력창 안쪽 맨 왼쪽 전환 아이콘 및 색상 표시 */
-#send_form.ooc-chat-inline-host {
-    position: relative;
+.ooc-chat-inline-host {
+    position: relative !important;
 }
 
 #ooc-chat-mode-toggle {
