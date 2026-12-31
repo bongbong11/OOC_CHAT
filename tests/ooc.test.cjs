@@ -344,3 +344,35 @@ test('retry failure aborts cleanly and restores partially disabled exclusions', 
     assert.equal(aborted, true);
     assert.equal(s.entries.a.enabled, true);
 });
+
+test('swipe, regenerate, and group rerolls recognize the preceding OOC message while previous AI reply is still at the end of coreChat', async () => {
+    for (const type of ['swipe', 'regenerate', 'group_chat', undefined]) {
+        const s = setup({ text: 'Explain.', storage: new Map([[LEGACY, 'Be concise.']]) });
+        await s.sendOocMessage();
+        const copy = [
+            { is_user: true, mes: s.context.chat[0].mes, extra: { ...s.context.chat[0].extra } },
+            { is_user: false, mes: 'Previous OOC answer' },
+        ];
+        let aborted = false;
+        s.sandbox.oocChatGenerationInterceptor(copy, 4096, () => { aborted = true; }, type);
+        assert.equal(aborted, false);
+        assert.equal(copy[0].mes, s.buildOocGenerationText('Explain.', 'Answer in English.', 'Be concise.'));
+        assert.equal(copy[1].mes, 'Previous OOC answer');
+        assert.equal(s.entries.a.enabled, false);
+        await s.context.eventSource.emit('gen_ended');
+        assert.equal(s.entries.a.enabled, true);
+    }
+    // 일반 RP 응답을 스와이프할 때는 이전 OOC 이력이 있어도 OOC로 오인하지 않아야 함
+    const rp = setup({ text: 'Explain.', storage: new Map([[LEGACY, 'Be concise.']]) });
+    await rp.sendOocMessage();
+    const rpSwipeCopy = [
+        { is_user: true, mes: rp.context.chat[0].mes, extra: { ...rp.context.chat[0].extra } },
+        { is_user: false, mes: 'OOC reply' },
+        { is_user: true, mes: 'Back to RP' },
+        { is_user: false, mes: 'RP reply' },
+    ];
+    rp.sandbox.oocChatGenerationInterceptor(rpSwipeCopy, 4096, () => assert.fail('must not abort'), 'swipe');
+    assert.equal(rpSwipeCopy[0].mes, rp.context.chat[0].mes);
+    assert.equal(rpSwipeCopy[2].mes, 'Back to RP');
+    assert.equal(rp.entries.a.enabled, true);
+});

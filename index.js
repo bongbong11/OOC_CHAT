@@ -128,11 +128,16 @@ function applyPromptExclusionsForCurrentGeneration(){
 
 // 스와이프·재생성·이어쓰기 시 임시 비활성화한 프롬프트 상태를 복원
 function cleanupRetryPromptStates(){const restore=restoreRetryPromptStates;restoreRetryPromptStates=()=>{};restore();}
-// 최초 전송 외 재생성 요청에서 OOC 대상 메시지를 판별
+// 최초 전송 외 재생성 요청에서 OOC 대상 메시지를 판별 (swipe/regenerate 시 coreChat 끝에 이전 AI 응답이 남아 있는 경우도 처리)
 function findRetryOocTarget(coreChat,type){
     if(!Array.isArray(coreChat)||!coreChat.length||type==='quiet'||type==='impersonate')return null;
-    const candidate=type==='continue'?(coreChat.length>=2&&coreChat.at(-1)?.is_user===false?coreChat.at(-2):null):coreChat.at(-1);
-    return candidate?.is_user&&candidate.extra?.ooc_chat?candidate:null;
+    const last=coreChat.at(-1);
+    if(last?.is_user)return last.extra?.ooc_chat?last:null;
+    if(last?.is_user===false&&coreChat.length>=2){
+        const prev=coreChat.at(-2);
+        return prev?.is_user&&prev.extra?.ooc_chat?prev:null;
+    }
+    return null;
 }
 
 // SillyTavern passes a separate model-context copy to this interceptor. Keep
