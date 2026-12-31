@@ -426,3 +426,18 @@ test('cancelActiveOocSend aborts translation without saving and stops generation
     assert.equal(g.context.chat[0].mes, '(OOC: Answer in English. Explain.)');
     assert.equal(g.input.disabled, false);
 });
+
+test('translated OOC text strips a single outer pair of dialogue quotes while preserving internal quote pairs', async () => {
+    const s = setup();
+    const p1 = s.sendOocMessage();
+    s.reply('"Back then, wasn\'t she considered useless? Does he not think that way?"');
+    await p1;
+    assert.equal(s.getOocDisplayText(s.context.chat[0]), "Back then, wasn't she considered useless? Does he not think that way?");
+    assert.equal(s.context.chat[0].mes, "(OOC: Answer in English. Back then, wasn't she considered useless? Does he not think that way?)");
+
+    s.input.value = '따옴표 둘';
+    const p2 = s.sendOocMessage();
+    s.reply('"Hello" and "world"');
+    await p2;
+    assert.equal(s.getOocDisplayText(s.context.chat[1]), '"Hello" and "world"');
+});

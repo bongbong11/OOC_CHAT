@@ -107,6 +107,15 @@ function cancelActiveOocSend(){
 async function emitIfAvailable(c,n,id){const t=c?.eventTypes?.[n];if(t&&c?.eventSource?.emit)await c.eventSource.emit(t,id);}
 function getInstruction(){return String(settings.instruction??'').trim();}
 function normalizeOocInput(text){const trimmed=String(text??'').trim();const match=trimmed.match(/^\(\s*ooc\s*:\s*([\s\S]*?)\s*\)$/i);return match?match[1].trim():trimmed;}
+// 번역기가 OOC 질문 전체를 대사 큰따옴표("...")로 감싼 경우 바깥 따옴표만 제거
+function stripOuterQuotes(text){
+    const trimmed=String(text??'').trim();
+    const match=trimmed.match(/^["“”]([\s\S]*?)["“”]$/);
+    if(!match)return trimmed;
+    const inner=match[1].trim();
+    if(!inner||/["“”]/.test(inner))return trimmed;
+    return inner;
+}
 function newOocId(){return globalThis.crypto?.randomUUID?.()??('ooc-'+Date.now()+'-'+Math.random().toString(36).slice(2));}
 function buildOocMessageText(text,instruction=getInstruction()){const inner=instruction?`${instruction} ${text}`:text;return `(OOC: ${inner})`;}
 function buildOocGenerationText(text,instruction,persona){const p=String(persona??'').trim();if(!p)return buildOocMessageText(text,instruction);const request=instruction?`${instruction} ${text}`:text;return `(OOC:\n<OOC_INSTRUCTION>\n${p}\n</OOC_INSTRUCTION>\n\n<OOC_REQUEST>\n${request}\n</OOC_REQUEST>\n)`;}
@@ -263,6 +272,8 @@ async function sendOocMessage(targetInput=null){
             if(job.cancelledByUser)return;
             if(!settings.translateInput)throw new Error('번역 확장 연동이 꺼져 전송을 중단했어. 원문으로 다시 보내 줘.');
             if(typeof text!=='string'||!text.trim()||KOREAN_INPUT_RE.test(text)||text.trimStart().startsWith('/'))throw new Error('올바른 영문 번역을 받지 못했어. 원문을 유지했어.');
+            text=stripOuterQuotes(text);
+            if(!text||text.startsWith('/'))throw new Error('올바른 영문 번역을 받지 못했어. 원문을 유지했어.');
         }
         assertCurrent(true);if(is_send_press)throw new Error('다른 응답이 생성 중이어서 OOC 전송을 중단했어.');
         storedText=buildOocMessageText(text,instruction);
