@@ -10,7 +10,8 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const LEGACY = 'OOC_CHAT_PERSONA_PROMPT', PRESETS = 'OOC_CHAT_PERSONA_PRESETS';
 
 function setup({ text = '설명해 줘', storage = new Map(), translator = true, translationEnabled=true, savedSettings=null } = {}) {
-    const input = { value: text, disabled: false, style: {}, focus() {}, scrollHeight: 32 };
+    const input = { id: 'ooc-chat-input', value: text, disabled: false, style: {}, focus() {}, scrollHeight: 32 };
+    const mainInput = { id: 'send_textarea', value: '', disabled: false, placeholder: 'Type a message...', dataset: {}, style: {}, classList: { _s: new Set(), toggle(c, v) { v ? this._s.add(c) : this._s.delete(c); }, contains(c) { return this._s.has(c); } }, focus() {}, dispatchEvent() {} };
     const button = { disabled: false, classList: { toggle() {} }, setAttribute() {} };
     const listeners = {}, requests = [], saves = [], rendered = [], prompts = [], toasts = [];
     const entries = { a: { enabled: true }, b: { enabled: false } };
@@ -49,15 +50,15 @@ function setup({ text = '설명해 줘', storage = new Map(), translator = true,
         document: {
             readyState: 'loading', addEventListener() {},
             documentElement: { style: { setProperty() {} } },
-            getElementById: id => ({ 'ooc-chat-input': input, 'ooc-chat-send': button })[id] ?? null,
+            getElementById: id => ({ 'ooc-chat-input': input, 'send_textarea': mainInput, 'ooc-chat-send': button })[id] ?? null,
         },
         window: { toastr: { error: message => toasts.push(message) } },
     };
     if (translator) sandbox.window.inputTranslator = { version: 1, translate: (text, options) => new Promise((resolve, reject) => requests.push({ text, options, resolve, reject })) };
     vm.createContext(sandbox);
-    vm.runInContext(source + '\nthis.api={sendOocMessage,getPersonaStore,getPersonaPrompt,selectPersonaPrompt,savePersonaPrompt,deletePersonaPrompt,getOocDisplayText,buildOocGenerationText,setTranslationEnabled}; loadSettings(); ensureOocBar=()=>{};scheduleVisibleDecoration=()=>{};decorateOocMessage=()=>{};bindEvents();', sandbox);
+    vm.runInContext(source + '\nthis.api={sendOocMessage,cancelActiveOocSend,setInputMode,setInlineOocMode,isInlineOocActive,getPersonaStore,getPersonaPrompt,selectPersonaPrompt,savePersonaPrompt,deletePersonaPrompt,getOocDisplayText,buildOocGenerationText,setTranslationEnabled}; loadSettings(); ensureOocBar=()=>{};scheduleVisibleDecoration=()=>{};decorateOocMessage=()=>{};bindEvents();', sandbox);
     return {
-        ...sandbox.api, input, requests, context, saves, rendered, prompts, entries, storage, toasts, sandbox,
+        ...sandbox.api, input, mainInput, requests, context, saves, rendered, prompts, entries, storage, toasts, sandbox,
         settings:extension_settings.OOC_CHAT,
         reply: value => requests.at(-1).resolve(value),
         changeChat: async (id = 'second', replace = true) => { chatId = id; if (replace) context.chat = []; await context.eventSource.emit('changed'); },
@@ -375,4 +376,55 @@ test('swipe, regenerate, and group rerolls recognize the preceding OOC message w
     assert.equal(rpSwipeCopy[0].mes, rp.context.chat[0].mes);
     assert.equal(rpSwipeCopy[2].mes, 'Back to RP');
     assert.equal(rp.entries.a.enabled, true);
+});
+
+test('inline single-input mode toggles cleanly, persists across sends, and resets when switching back to separate', async () => {
+    const s = setup({ text: '', translationEnabled: false, storage: new Map([[LEGACY, 'Be concise.']]) });
+    assert.equal(s.settings.inputMode, 'separate');
+    assert.equal(s.isInlineOocActive(), false);
+    s.setInputMode('inline');
+    s.setInlineOocMode(true);
+    assert.equal(s.isInlineOocActive(), true);
+    assert.equal(s.mainInput.classList.contains('ooc-chat-inline-active'), true);
+    assert.equal(s.mainInput.placeholder, 'OOC question...');
+    s.mainInput.value = '인라인 OOC 질문';
+    await s.sendOocMessage(s.mainInput);
+    assert.equal(s.context.chat.length, 1);
+    assert.equal(s.getOocDisplayText(s.context.chat[0]), '인라인 OOC 질문');
+    assert.equal(s.prompts[0][0].mes, s.buildOocGenerationText('인라인 OOC 질문', 'Answer in English.', 'Be concise.'));
+    assert.equal(s.mainInput.value, '');
+    // OOC 모드는 직접 끌 때까지 유지되어야 함
+    assert.equal(s.isInlineOocActive(), true);
+    s.setInputMode('separate');
+    assert.equal(s.isInlineOocActive(), false);
+    assert.equal(s.mainInput.placeholder, 'Type a message...');
+});
+
+test('cancelActiveOocSend aborts translation without saving and stops generation while keeping sent OOC message', async () => {
+    // 1. 번역 중 취소: 채팅에 저장하지 않고 입력 원문 유지
+    const t = setup();
+    const pendingTr = t.sendOocMessage();
+    assert.equal(t.cancelActiveOocSend(), true);
+    assert.equal(t.requests[0].options.signal.aborted, true);
+    t.requests[0].reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    await pendingTr;
+    assert.equal(t.context.chat.length, 0);
+    assert.equal(t.input.value, '설명해 줘');
+    assert.equal(t.toasts.length, 0);
+
+    // 2. 생성 중 취소: 생성만 중단하고 방금 보낸 OOC 메시지는 채팅에 유지
+    const g = setup({ text: 'Explain.', translationEnabled: false });
+    let resume, stopped = 0;
+    g.context.stopGeneration = () => { stopped += 1; };
+    g.onGenerate(() => new Promise(resolve => { resume = resolve; }));
+    const pendingGen = g.sendOocMessage();
+    await flush();
+    assert.equal(g.cancelActiveOocSend(), true);
+    assert.equal(stopped, 1);
+    assert.equal(g.entries.a.enabled, true);
+    resume();
+    await pendingGen;
+    assert.equal(g.context.chat.length, 1);
+    assert.equal(g.context.chat[0].mes, '(OOC: Answer in English. Explain.)');
+    assert.equal(g.input.disabled, false);
 });

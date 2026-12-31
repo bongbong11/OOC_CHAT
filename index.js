@@ -4,13 +4,13 @@ import { oai_settings, promptManager } from '../../../openai.js';
 import { saveSettingsDebounced, getCurrentChatId, is_send_press } from '../../../../script.js';
 
 const EXT_NAME='OOC_CHAT';
-const CONTAINER_ID='ooc-chat-container',ROW_ID='ooc-chat-row',LABEL_ID='ooc-chat-label',INPUT_ID='ooc-chat-input',SEND_ID='ooc-chat-send',COLLAPSE_ID='ooc-chat-collapse',SETTINGS_ID='ooc-chat-settings',POPOVER_ID='ooc-chat-prompt-popover',CLEAR_ID='ooc-chat-prompt-clear';
+const CONTAINER_ID='ooc-chat-container',ROW_ID='ooc-chat-row',LABEL_ID='ooc-chat-label',INPUT_ID='ooc-chat-input',SEND_ID='ooc-chat-send',COLLAPSE_ID='ooc-chat-collapse',SETTINGS_ID='ooc-chat-settings',POPOVER_ID='ooc-chat-prompt-popover',CLEAR_ID='ooc-chat-prompt-clear',TOGGLE_ID='ooc-chat-mode-toggle',WAND_ITEM_ID='ooc-chat-wand-settings';
 const PERSONA_STORAGE_KEY='OOC_CHAT_PERSONA_PROMPT';
 const PERSONA_PRESETS_KEY='OOC_CHAT_PERSONA_PRESETS';
 const KOREAN_INPUT_RE=/[\u1100-\u11FF\u3130-\u318F\uA960-\uA97F\uAC00-\uD7AF\uD7B0-\uD7FF]/;
 let chatRevision=0,inputRevision=0,activeSend=null,restoreRetryPromptStates=()=>{};
-const defaultSettings={instruction:'Answer in English.',messageColor:'#8fd3ff',showInput:true,translateInput:false,promptExclusions:{}};
-let settings={},sending=false,eventsBound=false,documentHandlersBound=false,initialized=false,barCollapsed=false,activePopoverTab='exclusions';
+const defaultSettings={instruction:'Answer in English.',messageColor:'#8fd3ff',showInput:true,inputMode:'separate',translateInput:false,promptExclusions:{}};
+let settings={},sending=false,eventsBound=false,documentHandlersBound=false,initialized=false,barCollapsed=false,inlineOocMode=false,activePopoverTab='exclusions';
 
 function loadSettings(){
     if(!extension_settings[EXT_NAME]) extension_settings[EXT_NAME]={...defaultSettings};
@@ -18,18 +18,73 @@ function loadSettings(){
     if(typeof settings.instruction!=='string') settings.instruction=defaultSettings.instruction;
     if(typeof settings.messageColor!=='string'||!settings.messageColor) settings.messageColor=defaultSettings.messageColor;
     if(typeof settings.showInput!=='boolean') settings.showInput=defaultSettings.showInput;
+    if(settings.inputMode!=='separate'&&settings.inputMode!=='inline') settings.inputMode=defaultSettings.inputMode;
     if(typeof settings.translateInput!=='boolean') settings.translateInput=defaultSettings.translateInput;
     if(!settings.promptExclusions||typeof settings.promptExclusions!=='object'||Array.isArray(settings.promptExclusions)) settings.promptExclusions={};
     applyMessageColor();
 }
 function saveSettings(){extension_settings[EXT_NAME]=settings;saveSettingsDebounced();}
 function setTranslationEnabled(value){settings.translateInput=value===true;if(!settings.translateInput&&activeSend?.translating)activeSend.controller.abort();saveSettings();}
+function getMainTextarea(){return document.getElementById('send_textarea');}
+function isInlineModeEnabled(){return Boolean(settings.showInput&&settings.inputMode==='inline');}
+function isInlineOocActive(){return Boolean(isInlineModeEnabled()&&inlineOocMode);}
+function syncInlineTogglePosition(){
+    const toggle=document.getElementById(TOGGLE_ID),textarea=getMainTextarea();
+    if(!toggle||toggle.hidden||!textarea)return;
+    toggle.style.left=`${Math.round(textarea.offsetLeft+4)}px`;
+    toggle.style.top=`${Math.round(textarea.offsetTop+Math.max(4,Math.min(8,(textarea.offsetHeight-20)/2)))}px`;
+}
+function applyInlineModeState(){
+    const textarea=getMainTextarea(),form=document.getElementById('send_form'),toggle=document.getElementById(TOGGLE_ID);
+    const inlineEnabled=isInlineModeEnabled(),active=isInlineOocActive();
+    if(form)form.classList.toggle('ooc-chat-inline-host',inlineEnabled);
+    if(toggle){
+        toggle.hidden=!inlineEnabled;
+        toggle.classList.toggle('ooc-chat-mode-active',active);
+        toggle.setAttribute('aria-pressed',String(active));
+        toggle.title=active?'OOC 모드 끄기 (일반 입력으로 전환)':'OOC 모드 켜기';
+    }
+    if(textarea){
+        textarea.classList.toggle('ooc-chat-inline-input',inlineEnabled);
+        textarea.classList.toggle('ooc-chat-inline-active',active);
+        if(active){
+            if(textarea.dataset.oocOrigPlaceholder===undefined)textarea.dataset.oocOrigPlaceholder=textarea.placeholder??'';
+            textarea.placeholder='OOC question...';
+        }else if(textarea.dataset.oocOrigPlaceholder!==undefined){
+            textarea.placeholder=textarea.dataset.oocOrigPlaceholder;
+            delete textarea.dataset.oocOrigPlaceholder;
+        }
+    }
+    if(inlineEnabled)requestAnimationFrame(syncInlineTogglePosition);
+}
+function setInlineOocMode(value){inlineOocMode=Boolean(value)&&isInlineModeEnabled();applyInlineModeState();}
+function setInputMode(mode){settings.inputMode=mode==='inline'?'inline':'separate';if(settings.inputMode!=='inline')inlineOocMode=false;applyBarVisibility();saveSettings();}
 function applyMessageColor(){document.documentElement.style.setProperty('--ooc-chat-message-color',settings.messageColor||defaultSettings.messageColor);}
-function applyBarVisibility(){const bar=document.getElementById(CONTAINER_ID);if(!bar)return;bar.hidden=!settings.showInput;if(!settings.showInput)closePromptPopover();}
-function setBarCollapsed(v){barCollapsed=Boolean(v);const bar=document.getElementById(CONTAINER_ID),b=document.getElementById(COLLAPSE_ID);if(!bar||!b)return;bar.classList.toggle('ooc-chat-collapsed',barCollapsed);b.setAttribute('aria-expanded',String(!barCollapsed));b.title=barCollapsed?'OOC 입력창 펼치기':'OOC 입력창 접기';const i=b.querySelector('i');if(i)i.className=barCollapsed?'fa-solid fa-chevron-up':'fa-solid fa-chevron-down';if(barCollapsed)closePromptPopover();}
+function applyBarVisibility(){const bar=document.getElementById(CONTAINER_ID);if(bar)bar.hidden=!settings.showInput||settings.inputMode==='inline';if(!settings.showInput){inlineOocMode=false;closePromptPopover();}applyInlineModeState();}
+function setBarCollapsed(v){barCollapsed=Boolean(v);const bar=document.getElementById(CONTAINER_ID),b=document.getElementById(COLLAPSE_ID);if(!bar||!b)return;bar.classList.toggle('ooc-chat-collapsed',barCollapsed);b.setAttribute('aria-expanded',String(!barCollapsed));b.title=barCollapsed?'OOC 입력창 펼치기':'OOC 입력창 접기';const i=b.querySelector('i');if(i)i.className=barCollapsed?'fa-solid fa-chevron-up':'fa-solid fa-chevron-down';if(barCollapsed&&settings.inputMode!=='inline')closePromptPopover();}
 function toast(message,type='info'){const t=window.toastr;if(t&&typeof t[type]==='function')t[type](message,'OOC Chat');else console[type==='error'?'error':'log'](`[OOC Chat] ${message}`);}
-function resizeInput(input){if(!input)return;input.style.height='auto';input.style.height=`${Math.min(input.scrollHeight,96)}px`;}
-function setSendingState(v){sending=v;const i=document.getElementById(INPUT_ID),b=document.getElementById(SEND_ID);if(i)i.disabled=v;if(b){b.disabled=v;b.classList.toggle('ooc-chat-sending',v);b.setAttribute('aria-busy',String(v));}}
+function resizeInput(input){if(!input||input===getMainTextarea())return;input.style.height='auto';input.style.height=`${Math.min(input.scrollHeight,96)}px`;}
+function setSendingState(v,targetInput=null){
+    sending=v;
+    const i=targetInput??document.getElementById(INPUT_ID),b=document.getElementById(SEND_ID),mainSend=document.getElementById('send_but');
+    if(i)i.disabled=v;
+    if(b){b.disabled=false;b.classList.toggle('ooc-chat-sending',v);b.setAttribute('aria-busy',String(v));b.title=v?'OOC 전송/생성 취소':'Send OOC message';b.setAttribute('aria-label',v?'OOC 전송/생성 취소':'Send OOC message');}
+    if(mainSend)mainSend.classList.toggle('ooc-chat-sending',v&&targetInput===getMainTextarea());
+}
+function cancelActiveOocSend(){
+    const job=activeSend;
+    if(!job||job.cancelledByUser)return false;
+    job.cancelledByUser=true;
+    if(job.generating){
+        getContext()?.stopGeneration?.();
+        job.controller.abort();
+        job.cleanup();
+        toast('OOC 생성을 중단했어.','info');
+        return true;
+    }
+    job.controller.abort();
+    return true;
+}
 async function emitIfAvailable(c,n,id){const t=c?.eventTypes?.[n];if(t&&c?.eventSource?.emit)await c.eventSource.emit(t,id);}
 function getInstruction(){return String(settings.instruction??'').trim();}
 function normalizeOocInput(text){const trimmed=String(text??'').trim();const match=trimmed.match(/^\(\s*ooc\s*:\s*([\s\S]*?)\s*\)$/i);return match?match[1].trim():trimmed;}
@@ -113,8 +168,15 @@ function renderPersonaTab(body){
     const note=document.createElement('div');note.className='ooc-chat-popover-note';note.textContent='이름별로 계정에 저장돼. 목록 선택은 즉시 적용되며, 편집 내용은 저장 버튼을 눌러야 남아. 선택을 바꾸기 전에 수정 내용을 저장해 줘. 선택한 프롬프트는 최신 OOC user 입력의 <OOC_INSTRUCTION> 블록에만 임시 결합돼.';
     wrap.append(select,name,ta,status,actions,note);body.appendChild(wrap);
 }
-function positionPromptPopover(){const p=document.getElementById(POPOVER_ID),label=document.getElementById(LABEL_ID);if(!p||p.hidden||!label)return;const r=label.getBoundingClientRect(),m=8,g=6,w=p.offsetWidth,h=p.offsetHeight;let left=Math.max(m,Math.min(r.left,window.innerWidth-w-m)),top=r.top-h-g;if(top<m)top=r.bottom+g;top=Math.max(m,Math.min(top,window.innerHeight-h-m));p.style.left=`${Math.round(left)}px`;p.style.top=`${Math.round(top)}px`;}
-function openPromptPopover(){if(barCollapsed)return;const p=ensurePromptPopover();renderPromptPopover();p.hidden=false;requestAnimationFrame(positionPromptPopover);}
+function getPopoverAnchor(){
+    const bar=document.getElementById(CONTAINER_ID),label=document.getElementById(LABEL_ID);
+    if(bar&&!bar.hidden&&label)return label;
+    const toggle=document.getElementById(TOGGLE_ID);
+    if(toggle&&!toggle.hidden)return toggle;
+    return document.getElementById('extensionsMenuButton')||getMainTextarea()||label;
+}
+function positionPromptPopover(){const p=document.getElementById(POPOVER_ID),anchor=getPopoverAnchor();if(!p||p.hidden||!anchor)return;const r=anchor.getBoundingClientRect(),m=8,g=6,w=p.offsetWidth,h=p.offsetHeight;let left=Math.max(m,Math.min(r.left,window.innerWidth-w-m)),top=r.top-h-g;if(top<m)top=r.bottom+g;top=Math.max(m,Math.min(top,window.innerHeight-h-m));p.style.left=`${Math.round(left)}px`;p.style.top=`${Math.round(top)}px`;}
+function openPromptPopover(){if(barCollapsed&&settings.inputMode!=='inline')return;const p=ensurePromptPopover();renderPromptPopover();p.hidden=false;requestAnimationFrame(positionPromptPopover);}
 function closePromptPopover(){const p=document.getElementById(POPOVER_ID);if(p)p.hidden=true;}
 function togglePromptPopover(){const p=ensurePromptPopover();p.hidden?openPromptPopover():closePromptPopover();}
 function applyPromptExclusionsForCurrentGeneration(){
@@ -166,14 +228,14 @@ globalThis.oocChatGenerationInterceptor=function(coreChat,contextSize,abort,type
     }catch(e){cleanupRetryPromptStates();abort(true);toast(`OOC 생성 오류: ${e.message}`,'error');}
 };
 
-async function sendOocMessage(){
-    if(sending||is_send_press)return;const input=document.getElementById(INPUT_ID);if(!input)return;let text=normalizeOocInput(input.value);if(!text)return;
+async function sendOocMessage(targetInput=null){
+    if(sending||is_send_press)return;const input=targetInput??document.getElementById(INPUT_ID);if(!input)return;const inputId=input.id||INPUT_ID;let text=normalizeOocInput(input.value);if(!text)return;
     const c=getContext();if(!c||!Array.isArray(c.chat)){toast('현재 채팅을 찾을 수 없어.','error');return;}
     const hasChar=c.characterId!==undefined&&c.characterId!==null,hasGroup=c.groupId!==undefined&&c.groupId!==null&&c.groupId!=='';if(!hasChar&&!hasGroup){toast('먼저 캐릭터나 그룹 채팅을 열어줘.','warning');return;}
     const instruction=getInstruction(),source=input.value,chat=c.chat,chatId=getCurrentChatId(),revision=chatRevision,editRevision=inputRevision,characterId=c.characterId,groupId=c.groupId;
-    const job={controller:new AbortController(),cleanup:()=>{}};activeSend=job;
-    setSendingState(true);closePromptPopover();let restorePromptStates=()=>{},storedText='',message=null,saved=false;
-    function assertCurrent(checkInput=false){const current=getContext();if(job.controller.signal.aborted||revision!==chatRevision||chat!==current?.chat||chatId!==getCurrentChatId()||(!hasGroup&&characterId!==current?.characterId)||groupId!==current?.groupId||(checkInput&&(input!==document.getElementById(INPUT_ID)||input.value!==source||editRevision!==inputRevision)))throw new Error('입력이나 대화가 바뀌어 OOC 전송을 중단했어.');}
+    const job={controller:new AbortController(),cleanup:()=>{},input,cancelledByUser:false};activeSend=job;
+    setSendingState(true,input);closePromptPopover();let restorePromptStates=()=>{},storedText='',message=null,saved=false;
+    function assertCurrent(checkInput=false){const current=getContext();if(job.controller.signal.aborted||revision!==chatRevision||chat!==current?.chat||chatId!==getCurrentChatId()||(!hasGroup&&characterId!==current?.characterId)||groupId!==current?.groupId||(checkInput&&(input!==document.getElementById(inputId)||input.value!==source||editRevision!==inputRevision)))throw new Error('입력이나 대화가 바뀌어 OOC 전송을 중단했어.');}
     job.cleanup=()=>{restorePromptStates();restorePromptStates=()=>{};};
     try{
         const persona=getPersonaPrompt();
@@ -182,6 +244,7 @@ async function sendOocMessage(){
             if(translator?.version!==1||typeof translator.translate!=='function')throw new Error('번역 기능을 사용할 수 없어. 번역 확장을 확인하거나 설정에서 번역 확장 연동을 꺼 줘.');
             job.translating=true;
             try{text=await translator.translate(text,{signal:job.controller.signal});}finally{job.translating=false;}
+            if(job.cancelledByUser)return;
             if(!settings.translateInput)throw new Error('번역 확장 연동이 꺼져 전송을 중단했어. 원문으로 다시 보내 줘.');
             if(typeof text!=='string'||!text.trim()||KOREAN_INPUT_RE.test(text)||text.trimStart().startsWith('/'))throw new Error('올바른 영문 번역을 받지 못했어. 원문을 유지했어.');
         }
@@ -190,7 +253,7 @@ async function sendOocMessage(){
         message={name:c.name1,is_user:true,is_system:false,send_date:new Date().toISOString(),mes:storedText,extra:{ooc_chat:true,ooc_instruction:instruction,ooc_request_id:newOocId()}};
         chat.push(message);const messageId=chat.length-1;
         await c.saveChat();saved=true;assertCurrent(true);
-        input.value='';resizeInput(input);c.scrollChatToBottom?.();
+        input.value='';if(input===getMainTextarea()){if(typeof Event==='function')input.dispatchEvent?.(new Event('input',{bubbles:true}));}else resizeInput(input);c.scrollChatToBottom?.();
         await emitIfAvailable(c,'MESSAGE_SENT',messageId);assertCurrent();
         c.addOneMessage(message);await emitIfAvailable(c,'USER_MESSAGE_RENDERED',messageId);assertCurrent();decorateOocMessage(messageId);
         if(is_send_press||chat.at(-1)!==message)throw new Error('채팅이 변경되거나 다른 응답이 시작되어 OOC 생성을 중단했어.');
@@ -200,20 +263,72 @@ async function sendOocMessage(){
         await c.executeSlashCommandsWithOptions('/trigger await=true',{handleParserErrors:true,handleExecutionErrors:true});
     }catch(e){
         if(message&&!saved){const index=chat.indexOf(message);if(index>=0)chat.splice(index,1);}
-        toast(`OOC 전송 오류: ${e?.message||e}`,'error');
+        if(job.cancelledByUser){if(!saved)toast('OOC 전송을 취소했어.','info');}
+        else toast(`OOC 전송 오류: ${e?.message||e}`,'error');
     }finally{
         job.cleanup();
-        if(activeSend===job){activeSend=null;setSendingState(false);if(!barCollapsed&&settings.showInput&&revision===chatRevision)input.focus();}
+        if(activeSend===job){activeSend=null;setSendingState(false,input);if(settings.showInput&&revision===chatRevision&&(input===getMainTextarea()||!barCollapsed))input.focus();}
     }
 }
 
-function buildBar(){const c=document.createElement('div');c.id=CONTAINER_ID;c.innerHTML=`<div id="${ROW_ID}" class="ooc-chat-row"><button id="${LABEL_ID}" class="menu_button ooc-chat-label" type="button" title="OOC 설정" aria-label="OOC 설정">OOC</button><textarea id="${INPUT_ID}" class="text_pole" rows="1" spellcheck="true" autocomplete="off" placeholder="OOC question..." aria-label="OOC message input"></textarea><button id="${SEND_ID}" class="menu_button" type="button" title="Send OOC message" aria-label="Send OOC message"><i class="fa-solid fa-paper-plane"></i></button></div><button id="${COLLAPSE_ID}" class="menu_button ooc-chat-collapse" type="button" title="OOC 입력창 접기" aria-label="OOC 입력창 접기" aria-expanded="true"><i class="fa-solid fa-chevron-down"></i></button>`;const input=c.querySelector(`#${INPUT_ID}`),send=c.querySelector(`#${SEND_ID}`),label=c.querySelector(`#${LABEL_ID}`),collapse=c.querySelector(`#${COLLAPSE_ID}`);input.addEventListener('input',()=>{inputRevision+=1;resizeInput(input);});input.addEventListener('keydown',e=>{if(e.isComposing||e.keyCode===229||e.repeat)return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendOocMessage();}});send.addEventListener('click',sendOocMessage);label.addEventListener('click',togglePromptPopover);collapse.addEventListener('click',()=>setBarCollapsed(!barCollapsed));return c;}
+function interceptMainSend(e){
+    const mainInput=getMainTextarea();
+    const isKey=e.type==='keydown';
+    if(isKey){
+        if(e.target!==mainInput||e.key!=='Enter'||e.shiftKey||e.altKey||e.metaKey)return;
+        if(e.isComposing||e.keyCode===229){if(isInlineOocActive()||activeSend?.input===mainInput)e.stopImmediatePropagation();return;}
+        if(activeSend?.input===mainInput){e.preventDefault();e.stopImmediatePropagation();return;}
+        if(!isInlineOocActive())return;
+        const raw=String(mainInput?.value??'');
+        if(!raw.trim()||raw.trimStart().startsWith('/'))return;
+        e.preventDefault();e.stopImmediatePropagation();
+        if(!e.repeat)void sendOocMessage(mainInput);
+        return;
+    }
+    const target=e.target;
+    if(!(target instanceof Element)||!target.closest('#send_but'))return;
+    if(activeSend){e.preventDefault();e.stopImmediatePropagation();cancelActiveOocSend();return;}
+    if(!isInlineOocActive())return;
+    const raw=String(mainInput?.value??'');
+    if(!raw.trim()||raw.trimStart().startsWith('/'))return;
+    e.preventDefault();e.stopImmediatePropagation();
+    void sendOocMessage(mainInput);
+}
+
+function buildBar(){const c=document.createElement('div');c.id=CONTAINER_ID;c.innerHTML=`<div id="${ROW_ID}" class="ooc-chat-row"><button id="${LABEL_ID}" class="menu_button ooc-chat-label" type="button" title="OOC 설정" aria-label="OOC 설정">OOC</button><textarea id="${INPUT_ID}" class="text_pole" rows="1" spellcheck="true" autocomplete="off" placeholder="OOC question..." aria-label="OOC message input"></textarea><button id="${SEND_ID}" class="menu_button" type="button" title="Send OOC message" aria-label="Send OOC message"><i class="fa-solid fa-paper-plane"></i></button></div><button id="${COLLAPSE_ID}" class="menu_button ooc-chat-collapse" type="button" title="OOC 입력창 접기" aria-label="OOC 입력창 접기" aria-expanded="true"><i class="fa-solid fa-chevron-down"></i></button>`;const input=c.querySelector(`#${INPUT_ID}`),send=c.querySelector(`#${SEND_ID}`),label=c.querySelector(`#${LABEL_ID}`),collapse=c.querySelector(`#${COLLAPSE_ID}`);input.addEventListener('input',()=>{inputRevision+=1;resizeInput(input);});input.addEventListener('keydown',e=>{if(e.isComposing||e.keyCode===229||e.repeat)return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendOocMessage(input);}});send.addEventListener('click',()=>{if(activeSend)cancelActiveOocSend();else sendOocMessage(input);});label.addEventListener('click',togglePromptPopover);collapse.addEventListener('click',()=>setBarCollapsed(!barCollapsed));return c;}
+function ensureInlineToggle(){
+    let toggle=document.getElementById(TOGGLE_ID);
+    if(!toggle){
+        const form=document.getElementById('send_form');
+        if(!form)return false;
+        toggle=document.createElement('button');
+        toggle.id=TOGGLE_ID;toggle.type='button';toggle.className='ooc-chat-mode-toggle';
+        toggle.setAttribute('aria-label','OOC 입력 모드 전환');toggle.setAttribute('aria-pressed','false');
+        toggle.innerHTML='<i class="fa-solid fa-right-left"></i>';
+        toggle.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();setInlineOocMode(!inlineOocMode);getMainTextarea()?.focus();});
+        form.appendChild(toggle);
+    }
+    applyInlineModeState();
+    return true;
+}
+function ensureWandMenuItem(){
+    if(document.getElementById(WAND_ITEM_ID))return true;
+    const menu=document.getElementById('extensionsMenu');
+    if(!menu)return false;
+    const item=document.createElement('div');
+    item.id=WAND_ITEM_ID;
+    item.className='list-group-item flex-container flexGap5 interactable';
+    item.innerHTML='<div class="extensionsMenuExtensionButton fa-solid fa-comment-dots"></div><span>OOC 설정</span>';
+    item.addEventListener('click',()=>{openPromptPopover();});
+    menu.appendChild(item);
+    return true;
+}
 function findSettingsRoot(){return document.getElementById('extensions_settings2')||document.getElementById('extensions_settings');}
-function injectSettingsPanel(){if(document.getElementById(SETTINGS_ID))return true;const root=findSettingsRoot();if(!root)return false;const p=document.createElement('div');p.id=SETTINGS_ID;p.className='extension_container';p.innerHTML=`<div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><b>OOC Chat</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down interactable" tabindex="0"></div></div><div class="inline-drawer-content"><div class="ooc-chat-settings-content"><label class="checkbox_label" for="ooc-chat-show-input"><input id="ooc-chat-show-input" type="checkbox" /><span>OOC 입력창 보이기</span></label><label class="checkbox_label" for="ooc-chat-translate-input"><input id="ooc-chat-translate-input" type="checkbox" /><span>번역 확장 연동</span></label><small>체크하면 한글 OOC를 영어로 번역한 뒤 보내. 꺼두면 번역 확장 없이 원문을 그대로 보내.</small><label for="ooc-chat-instruction">OOC 뒤 고정 문구</label><textarea id="ooc-chat-instruction" class="text_pole" rows="2" placeholder="예: Answer in English."></textarea><small>모델에는 (OOC: [이 문구] [입력 내용]) 형태로 전달돼. 비워두면 (OOC: [입력 내용])만 전달돼.</small><label for="ooc-chat-color">OOC 메시지 글자색</label><div class="ooc-chat-color-row"><input id="ooc-chat-color" type="color" /><span id="ooc-chat-color-value"></span></div><small>입력창 왼쪽 OOC 버튼에서 프리셋별 제외 프롬프트와 공통 OOC 프롬프트를 설정할 수 있어.</small><button id="ooc-chat-settings-save" class="menu_button" type="button">저장</button></div></div></div>`;root.appendChild(p);const translate=p.querySelector('#ooc-chat-translate-input');translate.checked=settings.translateInput;translate.addEventListener('change',()=>setTranslationEnabled(translate.checked));const show=p.querySelector('#ooc-chat-show-input'),instruction=p.querySelector('#ooc-chat-instruction'),color=p.querySelector('#ooc-chat-color'),value=p.querySelector('#ooc-chat-color-value'),save=p.querySelector('#ooc-chat-settings-save');show.checked=settings.showInput;instruction.value=settings.instruction;color.value=settings.messageColor;value.textContent=settings.messageColor;show.addEventListener('change',()=>{settings.showInput=show.checked;applyBarVisibility();saveSettings();});color.addEventListener('input',()=>{value.textContent=color.value;document.documentElement.style.setProperty('--ooc-chat-message-color',color.value);});save.addEventListener('click',()=>{settings.showInput=show.checked;settings.instruction=instruction.value.trim();settings.messageColor=color.value;applyBarVisibility();applyMessageColor();saveSettings();scheduleVisibleDecoration();toast('설정을 저장했어.','success');});return true;}
-function ensureOocBar(){let bar=document.getElementById(CONTAINER_ID);if(!bar){const form=document.getElementById('send_form');if(!form?.parentElement)return false;bar=buildBar();form.parentElement.insertBefore(bar,form);setBarCollapsed(barCollapsed);}applyBarVisibility();return true;}
+function injectSettingsPanel(){if(document.getElementById(SETTINGS_ID))return true;const root=findSettingsRoot();if(!root)return false;const p=document.createElement('div');p.id=SETTINGS_ID;p.className='extension_container';p.innerHTML=`<div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><b>OOC Chat</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down interactable" tabindex="0"></div></div><div class="inline-drawer-content"><div class="ooc-chat-settings-content"><label class="checkbox_label" for="ooc-chat-show-input"><input id="ooc-chat-show-input" type="checkbox" /><span>OOC 입력창 보이기</span></label><label for="ooc-chat-input-mode">입력창 방식</label><select id="ooc-chat-input-mode" class="text_pole"><option value="separate">기존 2단 입력창</option><option value="inline">단일 입력창 (전환 아이콘)</option></select><small>단일 입력창 모드에서는 기본 입력창 왼쪽의 작은 전환 아이콘으로 OOC 모드를 켜고 끌 수 있으며, OOC 설정은 마법봉 메뉴에서 열 수 있어.</small><label class="checkbox_label" for="ooc-chat-translate-input"><input id="ooc-chat-translate-input" type="checkbox" /><span>번역 확장 연동</span></label><small>체크하면 한글 OOC를 영어로 번역한 뒤 보내. 꺼두면 번역 확장 없이 원문을 그대로 보내.</small><label for="ooc-chat-instruction">OOC 뒤 고정 문구</label><textarea id="ooc-chat-instruction" class="text_pole" rows="2" placeholder="예: Answer in English."></textarea><small>모델에는 (OOC: [이 문구] [입력 내용]) 형태로 전달돼. 비워두면 (OOC: [입력 내용])만 전달돼.</small><label for="ooc-chat-color">OOC 메시지 글자색</label><div class="ooc-chat-color-row"><input id="ooc-chat-color" type="color" /><span id="ooc-chat-color-value"></span></div><small>입력창 왼쪽 OOC 버튼 또는 마법봉 메뉴의 OOC 설정에서 프리셋별 제외 프롬프트와 공통 OOC 프롬프트를 설정할 수 있어.</small><button id="ooc-chat-settings-save" class="menu_button" type="button">저장</button></div></div></div>`;root.appendChild(p);const translate=p.querySelector('#ooc-chat-translate-input');translate.checked=settings.translateInput;translate.addEventListener('change',()=>setTranslationEnabled(translate.checked));const show=p.querySelector('#ooc-chat-show-input'),mode=p.querySelector('#ooc-chat-input-mode'),instruction=p.querySelector('#ooc-chat-instruction'),color=p.querySelector('#ooc-chat-color'),value=p.querySelector('#ooc-chat-color-value'),save=p.querySelector('#ooc-chat-settings-save');show.checked=settings.showInput;mode.value=settings.inputMode;instruction.value=settings.instruction;color.value=settings.messageColor;value.textContent=settings.messageColor;show.addEventListener('change',()=>{settings.showInput=show.checked;applyBarVisibility();saveSettings();});mode.addEventListener('change',()=>setInputMode(mode.value));color.addEventListener('input',()=>{value.textContent=color.value;document.documentElement.style.setProperty('--ooc-chat-message-color',color.value);});save.addEventListener('click',()=>{settings.showInput=show.checked;settings.inputMode=mode.value==='inline'?'inline':'separate';settings.instruction=instruction.value.trim();settings.messageColor=color.value;applyBarVisibility();applyMessageColor();saveSettings();scheduleVisibleDecoration();toast('설정을 저장했어.','success');});return true;}
+function ensureOocBar(){let bar=document.getElementById(CONTAINER_ID);if(!bar){const form=document.getElementById('send_form');if(!form?.parentElement)return false;bar=buildBar();form.parentElement.insertBefore(bar,form);setBarCollapsed(barCollapsed);}ensureInlineToggle();ensureWandMenuItem();applyBarVisibility();return true;}
 function ensureUi(){ensureOocBar();injectSettingsPanel();}
 function scheduleUiBootstrap(){[0,250,1000,2500,5000].forEach(d=>setTimeout(ensureUi,d));}
-function bindDocumentHandlers(){if(documentHandlersBound)return;documentHandlersBound=true;document.addEventListener('pointerdown',e=>{const p=document.getElementById(POPOVER_ID);if(!p||p.hidden)return;const l=document.getElementById(LABEL_ID);if(p.contains(e.target)||l?.contains(e.target))return;closePromptPopover();},true);document.addEventListener('keydown',e=>{if(e.key==='Escape')closePromptPopover();});window.addEventListener('resize',()=>{const p=document.getElementById(POPOVER_ID);if(p&&!p.hidden)positionPromptPopover();});}
+function bindDocumentHandlers(){if(documentHandlersBound)return;documentHandlersBound=true;window.addEventListener('keydown',interceptMainSend,true);window.addEventListener('click',interceptMainSend,true);document.addEventListener('input',e=>{if(e.target===getMainTextarea()){inputRevision+=1;syncInlineTogglePosition();}},true);document.addEventListener('pointerdown',e=>{const p=document.getElementById(POPOVER_ID);if(!p||p.hidden)return;const l=document.getElementById(LABEL_ID),w=document.getElementById(WAND_ITEM_ID);if(p.contains(e.target)||l?.contains(e.target)||w?.contains(e.target))return;closePromptPopover();},true);document.addEventListener('keydown',e=>{if(e.key==='Escape')closePromptPopover();});window.addEventListener('resize',()=>{syncInlineTogglePosition();const p=document.getElementById(POPOVER_ID);if(p&&!p.hidden)positionPromptPopover();});}
 function bindEvents(){if(eventsBound)return;const c=getContext(),es=c?.eventSource,et=c?.eventTypes;if(!es||!et)return;if(et.APP_READY)es.on(et.APP_READY,()=>{ensureUi();scheduleVisibleDecoration();});if(et.CHAT_CHANGED)es.on(et.CHAT_CHANGED,()=>{chatRevision+=1;if(activeSend?.generating&&is_send_press)c.stopGeneration?.();activeSend?.controller.abort();activeSend?.cleanup();cleanupRetryPromptStates();ensureOocBar();closePromptPopover();scheduleVisibleDecoration();});if(et.GENERATION_ENDED)es.on(et.GENERATION_ENDED,cleanupRetryPromptStates);if(et.GENERATION_STOPPED)es.on(et.GENERATION_STOPPED,cleanupRetryPromptStates);if(et.OAI_PRESET_CHANGED_AFTER)es.on(et.OAI_PRESET_CHANGED_AFTER,()=>{const p=document.getElementById(POPOVER_ID);if(p&&!p.hidden){renderPromptPopover();requestAnimationFrame(positionPromptPopover);}});if(et.USER_MESSAGE_RENDERED)es.on(et.USER_MESSAGE_RENDERED,id=>decorateOocMessage(id));if(et.MESSAGE_EDITED)es.on(et.MESSAGE_EDITED,id=>setTimeout(()=>decorateOocMessage(id),0));eventsBound=true;}
 async function initOocChat(){if(initialized)return;initialized=true;loadSettings();bindEvents();bindDocumentHandlers();ensureUi();scheduleUiBootstrap();scheduleVisibleDecoration();console.log('[OOC Chat] v1.6.3 loaded');}
 export async function init(){await initOocChat();}
